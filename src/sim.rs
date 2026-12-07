@@ -151,11 +151,11 @@ impl From<CargoAction> for CargoOps {
         match action {
             CargoAction::Load(dest) => Self {
                 load: Some(dest),
-                ..Self::default()
+                unload: None,
             },
             CargoAction::Unload(dest) => Self {
                 unload: Some(dest),
-                ..Self::default()
+                load: None,
             },
             CargoAction::Swap {
                 load_dest,
@@ -367,7 +367,25 @@ fn reduce_actions(old: CargoAction, new: CargoAction, dock: usize) -> Option<Eve
     let cancel_unload = old.unload == new.load && old.unload.is_some();
 
     match (cancel_load, cancel_unload) {
-        (false, false) => None,
+        (false, false) => match (old.load, old.unload, new.load, new.unload) {
+            // An unload followed by a distinct load is one swap. This also
+            // covers delivery unloads: the cargo is still removed by the
+            // swap, rather than returned to dock inventory.
+            (None, Some(unload_dest), Some(load_dest), None) if unload_dest != load_dest => {
+                Some(ReplaceWith(Swap {
+                    load_dest,
+                    unload_dest,
+                }))
+            }
+            // Likewise when the load was planned before the unload.
+            (Some(load_dest), None, None, Some(unload_dest)) if unload_dest != load_dest => {
+                Some(ReplaceWith(Swap {
+                    load_dest,
+                    unload_dest,
+                }))
+            }
+            _ => None,
+        },
         (true, true) => Some(Remove),
         (true, false) => Some(match (old.unload, new.load) {
             (None, None) => Remove,
@@ -936,6 +954,35 @@ mod tests {
         assert!(
             View::for_command(&FleetCommand::View(ViewCommand::GetStateAt { tick: -1 })).is_err()
         );
+    }
+
+    #[test]
+    fn distinct_non_delivered_unload_and_load_reduce_to_a_swap() {
+        assert!(matches!(
+            reduce_actions(CargoAction::Unload(1), CargoAction::Load(2), 0),
+            Some(EventLogEdit::ReplaceWith(CargoAction::Swap {
+                load_dest: 2,
+                unload_dest: 1,
+            }))
+        ));
+        assert!(matches!(
+            reduce_actions(CargoAction::Load(2), CargoAction::Unload(1), 0),
+            Some(EventLogEdit::ReplaceWith(CargoAction::Swap {
+                load_dest: 2,
+                unload_dest: 1,
+            }))
+        ));
+    }
+
+    #[test]
+    fn delivered_unload_and_load_reduce_to_a_swap() {
+        assert!(matches!(
+            reduce_actions(CargoAction::Unload(0), CargoAction::Load(1), 0),
+            Some(EventLogEdit::ReplaceWith(CargoAction::Swap {
+                load_dest: 1,
+                unload_dest: 0,
+            }))
+        ));
     }
 
     #[test]
