@@ -6,9 +6,57 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+/// The domain representation of a vessel's state.
+///
+/// `location` is always the location the vessel is currently at (or departed
+/// from while in transit). The status contains only the state-specific data.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VesselState {
+    pub location: usize,
+    pub status: VesselStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VesselStatus {
+    Idle,
+    Transit { to: usize, arrives_at_tick: usize },
+    Docked,
+}
+
+impl VesselState {
+    pub fn idle(location: usize) -> Self {
+        Self {
+            location,
+            status: VesselStatus::Idle,
+        }
+    }
+
+    pub fn docked(location: usize) -> Self {
+        Self {
+            location,
+            status: VesselStatus::Docked,
+        }
+    }
+
+    pub fn transit(from: usize, to: usize, arrives_at_tick: usize) -> Self {
+        Self {
+            location: from,
+            status: VesselStatus::Transit {
+                to,
+                arrives_at_tick,
+            },
+        }
+    }
+
+    pub fn is_docked(&self) -> bool {
+        matches!(self.status, VesselStatus::Docked)
+    }
+}
+
+/// The serialized/public representation of a vessel state.
 #[derive(Debug, Serialize, Clone, Copy, PartialEq)]
 #[serde(tag = "state", rename_all = "lowercase")]
-pub enum VesselState {
+pub enum VesselStateView {
     Idle {
         location: usize,
     },
@@ -20,6 +68,23 @@ pub enum VesselState {
     Docked {
         location: usize,
     },
+}
+
+impl From<VesselState> for VesselStateView {
+    fn from(VesselState { location, status }: VesselState) -> Self {
+        match status {
+            VesselStatus::Idle => Self::Idle { location },
+            VesselStatus::Transit {
+                to,
+                arrives_at_tick,
+            } => Self::Transit {
+                from: location,
+                to,
+                arrives_at_tick,
+            },
+            VesselStatus::Docked => Self::Docked { location },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,7 +108,7 @@ impl Serialize for Vessel {
         #[allow(non_camel_case_types)]
         struct vessel {
             #[serde(flatten)]
-            state: VesselState,
+            state: VesselStateView,
             cargo: Vec<cargo>,
         }
         let mut cargo = vec![];
@@ -57,7 +122,7 @@ impl Serialize for Vessel {
         }
 
         let item = vessel {
-            state: self.state,
+            state: self.state.into(),
             cargo,
         };
 
@@ -207,7 +272,7 @@ fn init_fleet(init: Init) -> anyhow::Result<Fleet> {
             .insert(
                 vessel.clone(),
                 Vessel {
-                    state: VesselState::Idle { location },
+                    state: VesselState::idle(location),
                     cargo: vec![0; n],
                 },
             )
@@ -267,14 +332,14 @@ fn apply_tick(fleet: &mut Fleet, manifest: &[Cargo]) -> anyhow::Result<()> {
     apply_manifest(&mut next.cargo_manifest, manifest)?;
     let tick = fleet.committed.rest_len() + 1;
     for Vessel { state, .. } in next.vessels.values_mut() {
-        if let &mut VesselState::Transit {
+        if let VesselStatus::Transit {
             arrives_at_tick,
             to,
             ..
-        } = state
+        } = state.status
             && arrives_at_tick == tick
         {
-            *state = VesselState::Idle { location: to };
+            *state = VesselState::idle(to);
         }
     }
     fleet.planned.clear();
@@ -333,9 +398,7 @@ fn reduce_vessel_event(
 ) {
     events.retain(|event| match &event {
         Event::Vessel { id: candidate, .. } if candidate == &id => false,
-        Event::Cargo(CargoEvent { vessel, .. })
-            if vessel == &id && !matches!(pending_state, VesselState::Docked { .. }) =>
-        {
+        Event::Cargo(CargoEvent { vessel, .. }) if vessel == &id && !pending_state.is_docked() => {
             false
         }
         _ => true,
@@ -374,14 +437,15 @@ fn validate_action(
     throughput: &[usize],
     fleet_state: &FleetState,
 ) -> anyhow::Result<()> {
-    let VesselState::Docked { .. } = get_vessel(&fleet_state.vessels, &vessel)?.state else {
+    if !get_vessel(&fleet_state.vessels, &vessel)?.state.is_docked() {
         bail!("vessel {vessel} is not committed as docked");
-    };
+    }
     let pending = projected_state(fleet_state, events)?;
     let pending_vessel = get_vessel(&pending.vessels, &vessel)?;
-    let VesselState::Docked { location: dock } = pending_vessel.state else {
+    if !pending_vessel.state.is_docked() {
         bail!("vessel {vessel} is not docked");
-    };
+    }
+    let dock = pending_vessel.state.location;
 
     match action {
         CargoAction::Unload(_) => (),
@@ -567,17 +631,14 @@ fn event<'a>(
     match command {
         SetDest { vessel_id, dest } => {
             let committed_state = get_vessel(vessels, &vessel_id)?.state;
-            let VesselState::Idle { location: from } = committed_state else {
+            let VesselStatus::Idle = committed_state.status else {
                 bail!("vessel {vessel_id} is not idle");
             };
+            let from = committed_state.location;
             let state = if from == dest {
-                VesselState::Idle { location: from }
+                VesselState::idle(from)
             } else {
-                VesselState::Transit {
-                    from,
-                    to: dest,
-                    arrives_at_tick: tick + travel_times[from][dest],
-                }
+                VesselState::transit(from, dest, tick + travel_times[from][dest])
             };
             reduce_vessel_event(vessel_id, state, committed_state, planned);
             Ok(None)
@@ -585,28 +646,34 @@ fn event<'a>(
         Dock { vessel_id } => {
             let committed_state = get_vessel(vessels, &vessel_id)?.state;
             let pending = projected_state(committed, planned)?;
-            match get_vessel(&pending.vessels, &vessel_id)?.state {
-                VesselState::Idle { location } => {
+            let pending_state = get_vessel(&pending.vessels, &vessel_id)?.state;
+            if pending_state.is_docked() {
+                return Ok(None);
+            }
+            match pending_state.status {
+                VesselStatus::Idle => {
+                    let location = pending_state.location;
                     reduce_vessel_event(
                         vessel_id,
-                        VesselState::Docked { location },
+                        VesselState::docked(location),
                         committed_state,
                         planned,
                     );
                     Ok(None)
                 }
-                VesselState::Docked { .. } => Ok(None),
                 _ => Err(anyhow!("vessel {vessel_id} is not idle")),
             }
         }
         Undock { vessel_id } => {
             let committed_state = get_vessel(vessels, &vessel_id)?.state;
             let pending = projected_state(committed, planned)?;
-            match get_vessel(&pending.vessels, &vessel_id)?.state {
-                VesselState::Docked { location } => {
+            let pending_state = get_vessel(&pending.vessels, &vessel_id)?.state;
+            match pending_state.status {
+                VesselStatus::Docked => {
+                    let location = pending_state.location;
                     reduce_vessel_event(
                         vessel_id,
-                        VesselState::Idle { location },
+                        VesselState::idle(location),
                         committed_state,
                         planned,
                     );
@@ -703,21 +770,14 @@ pub enum Operation<'a> {
 impl<'a> From<&'a Event> for Operation<'a> {
     fn from(event: &'a Event) -> Self {
         match event {
-            Event::Vessel {
-                id,
-                state: VesselState::Transit { to, .. },
-            } => Self::SetDestination {
-                vessel_id: id,
-                destination: *to,
+            Event::Vessel { id, state } => match state.status {
+                VesselStatus::Transit { to, .. } => Self::SetDestination {
+                    vessel_id: id,
+                    destination: to,
+                },
+                VesselStatus::Docked => Self::Dock { vessel_id: id },
+                VesselStatus::Idle => Self::Undock { vessel_id: id },
             },
-            Event::Vessel {
-                id,
-                state: VesselState::Docked { .. },
-            } => Self::Dock { vessel_id: id },
-            Event::Vessel {
-                id,
-                state: VesselState::Idle { .. },
-            } => Self::Undock { vessel_id: id },
             Event::Cargo(CargoEvent {
                 vessel,
                 action: CargoAction::Load(destination),
@@ -998,11 +1058,11 @@ mod tests {
         }
 
         fn docked_vessel(self, id: &str, cargo: Vec<usize>) -> Self {
-            self.vessel(id, VesselState::Docked { location: 0 }, cargo)
+            self.vessel(id, VesselState::docked(0), cargo)
         }
 
         fn idle_vessel(self, id: &str, cargo: Vec<usize>) -> Self {
-            self.vessel(id, VesselState::Idle { location: 0 }, cargo)
+            self.vessel(id, VesselState::idle(0), cargo)
         }
 
         fn dock_cargo(mut self, destination: usize, quantity: usize) -> Self {
@@ -1144,20 +1204,18 @@ mod tests {
                 vessel_id: "v1".into(),
                 dest: destination,
             })).unwrap();
-            let transit_is_planned = matches!(
-                fleet.planned.as_slice(),
-                [Event::Vessel {
-                    id,
-                    state: VesselState::Transit {
-                        from,
-                        to,
-                        arrives_at_tick,
-                    },
-                }] if id == "v1"
-                    && *from == current
-                    && *to == destination
-                    && *arrives_at_tick == duration
-            );
+            let transit_is_planned = match fleet.planned.as_slice() {
+                [Event::Vessel { id, state }] => {
+                    id == "v1"
+                        && state.location == current
+                        && matches!(
+                            state.status,
+                            VesselStatus::Transit { to, arrives_at_tick }
+                                if to == destination && arrives_at_tick == duration
+                        )
+                }
+                _ => false,
+            };
             prop_assert!(transit_is_planned);
 
             fleet.apply(FleetCommand::Planned(MutCommand::SetDest {
@@ -1221,15 +1279,9 @@ mod tests {
                 for (index, &arrives_at_tick) in durations.iter().enumerate() {
                     let destination = index + 1;
                     let expected = if tick < arrives_at_tick {
-                        VesselState::Transit {
-                            from: 0,
-                            to: destination,
-                            arrives_at_tick,
-                        }
+                        VesselState::transit(0, destination, arrives_at_tick)
                     } else {
-                        VesselState::Idle {
-                            location: destination,
-                        }
+                        VesselState::idle(destination)
                     };
                     prop_assert_eq!(
                         fleet.committed.last().vessels[&format!("v{index}")].state,
@@ -1353,10 +1405,10 @@ mod tests {
             apply_events(&mut expected, &fleet.planned).unwrap();
             let next_tick = fleet.committed.rest_len() + 1;
             for vessel in expected.vessels.values_mut() {
-                if let VesselState::Transit { to, arrives_at_tick, .. } = vessel.state
+                if let VesselStatus::Transit { to, arrives_at_tick } = vessel.state.status
                     && arrives_at_tick == next_tick
                 {
-                    vessel.state = VesselState::Idle { location: to };
+                    vessel.state = VesselState::idle(to);
                 }
             }
 
@@ -1365,6 +1417,175 @@ mod tests {
             })).unwrap();
             prop_assert_eq!(fleet.committed.last(), &expected);
             prop_assert!(fleet.planned.is_empty());
+        }
+
+        #[test]
+        fn successful_public_commands_preserve_event_references(
+            commands in prop::collection::vec(planned_command_strategy(), 0..40),
+        ) {
+            let mut fleet = integration_test_fleet();
+            let locations = fleet.travel_times.n();
+
+            for command in commands {
+                let result = fleet.apply(FleetCommand::Planned(command));
+
+                if result.is_ok() {
+                    for event in &fleet.planned {
+                        match event {
+                            Event::Vessel { id, state } => {
+                                prop_assert!(fleet.committed.last().vessels.contains_key(id));
+                                if let VesselStatus::Transit { to, .. } = state.status {
+                                    let from = state.location;
+                                    prop_assert!(from < locations);
+                                    prop_assert!(to < locations);
+                                }
+                            }
+                            Event::Cargo(CargoEvent {
+                                vessel,
+                                dock,
+                                action,
+                            }) => {
+                                prop_assert!(fleet.committed.last().vessels.contains_key(vessel));
+                                prop_assert!(*dock < locations);
+                                match action {
+                                    CargoAction::Load(dest) | CargoAction::Unload(dest) => {
+                                        prop_assert!(*dest < locations);
+                                    }
+                                    CargoAction::Swap {
+                                        load_dest,
+                                        unload_dest,
+                                    } => {
+                                        prop_assert!(*load_dest < locations);
+                                        prop_assert!(*unload_dest < locations);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        fleet.status(View::Planned)
+                    }));
+                    prop_assert!(status.is_ok(), "planned status panicked: {status:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn multi_tick_multi_dock_operations_preserve_each_dock_and_history(
+            throughputs in (2usize..7).prop_flat_map(|locations| {
+                prop::collection::vec(1usize..5, locations..=locations)
+            }),
+        ) {
+            let locations = throughputs.len();
+            let vessels = (0..locations)
+                .map(|location| VesselLocation {
+                    vessel: format!("v{location}"),
+                    location,
+                })
+                .collect();
+            let cargo_manifest = (0..locations)
+                .flat_map(|dock| {
+                    (0..locations).filter_map(move |dest| {
+                        (dock != dest).then_some(Cargo {
+                            quantity: 10,
+                            dock,
+                            dest,
+                        })
+                    })
+                })
+                .collect();
+            let travel_times = travel_times(locations);
+            let mut fleet = init_fleet(Init {
+                travel_times,
+                vessels,
+                dock_throughput: throughputs.clone(),
+                cargo_manifest,
+            })
+            .unwrap();
+
+            // Dock every vessel on the first planning cycle, then commit it.
+            for location in 0..locations {
+                fleet
+                    .apply(FleetCommand::Planned(MutCommand::Dock {
+                        vessel_id: format!("v{location}"),
+                    }))
+                    .unwrap();
+            }
+            fleet
+                .apply(FleetCommand::Advance(Tick::Tick {
+                    cargo_manifest: vec![],
+                }))
+                .unwrap();
+            let after_docking = serde_json::to_value(fleet.status(View::LastCommitted)).unwrap();
+
+            // Exercise every dock independently up to its own throughput limit.
+            for (dock, &throughput) in throughputs.iter().enumerate() {
+                let destination = (dock + 1) % locations;
+                for _ in 0..throughput {
+                    fleet
+                        .apply(FleetCommand::Planned(MutCommand::Load {
+                            vessel_id: format!("v{dock}"),
+                            dest: destination,
+                        }))
+                        .unwrap();
+                }
+            }
+            for (dock, &throughput) in throughputs.iter().enumerate() {
+                let operations = fleet.planned.iter().filter(|event| {
+                    matches!(event, Event::Cargo(CargoEvent { dock: event_dock, .. })
+                        if *event_dock == dock)
+                }).count();
+                prop_assert_eq!(operations, throughput);
+            }
+
+            fleet
+                .apply(FleetCommand::Advance(Tick::Tick {
+                    cargo_manifest: vec![],
+                }))
+                .unwrap();
+            let after_loading = serde_json::to_value(fleet.status(View::LastCommitted)).unwrap();
+
+            // Unload on the following tick and verify that each dock gets its cargo back.
+            for (dock, &throughput) in throughputs.iter().enumerate() {
+                let destination = (dock + 1) % locations;
+                for _ in 0..throughput {
+                    fleet
+                        .apply(FleetCommand::Planned(MutCommand::Unload {
+                            vessel_id: format!("v{dock}"),
+                            dest: destination,
+                        }))
+                        .unwrap();
+                }
+            }
+            fleet
+                .apply(FleetCommand::Advance(Tick::Tick {
+                    cargo_manifest: vec![],
+                }))
+                .unwrap();
+            let after_unloading = serde_json::to_value(fleet.status(View::LastCommitted)).unwrap();
+            let historical_after_docking =
+                serde_json::to_value(fleet.status(View::CommittedAt(1))).unwrap();
+            let historical_after_loading =
+                serde_json::to_value(fleet.status(View::CommittedAt(2))).unwrap();
+
+            prop_assert_eq!(
+                &after_unloading["payload"]["vessels"],
+                &after_docking["payload"]["vessels"]
+            );
+            prop_assert_eq!(
+                &after_unloading["payload"]["cargo"],
+                &after_docking["payload"]["cargo"]
+            );
+            prop_assert_eq!(
+                &historical_after_docking["payload"],
+                &after_docking["payload"]
+            );
+            prop_assert_eq!(
+                &historical_after_loading["payload"],
+                &after_loading["payload"]
+            );
+            prop_assert_eq!(fleet.committed.rest_len(), 3);
         }
 
         #[test]
@@ -1437,7 +1658,7 @@ mod tests {
             apply_events(&mut projected, &fleet.planned).unwrap();
             prop_assert_eq!(
                 projected.vessels[removed].state,
-                VesselState::Idle { location: 0 }
+                VesselState::idle(0)
             );
         }
 
